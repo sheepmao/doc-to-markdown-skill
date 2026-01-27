@@ -47,6 +47,13 @@ def convert_doc_to_docx(doc_path, output_path=None):
             "Or download from: https://www.libreoffice.org/download/"
         )
 
+    # In sandboxed tool runners, HOME may be read-only; LibreOffice headless can abort.
+    if not os.access(Path.home(), os.W_OK):
+        raise RuntimeError(
+            "HOME is not writable in this environment; LibreOffice headless .doc conversion may crash.\n"
+            "Workaround: convert .doc → .docx outside the sandbox, then convert the .docx to Markdown."
+        )
+
     doc_path = os.path.abspath(doc_path)
 
     if not os.path.exists(doc_path):
@@ -87,8 +94,22 @@ def convert_doc_to_docx(doc_path, output_path=None):
         )
 
         if result.returncode != 0:
-            print(f"Error: {result.stderr}", file=sys.stderr)
-            raise RuntimeError(f"LibreOffice conversion failed: {result.stderr}")
+            stderr = (result.stderr or "").strip()
+            stdout = (result.stdout or "").strip()
+            details = "\n".join([part for part in [stderr, stdout] if part])
+
+            if not details:
+                details = f"(no output; exit code {result.returncode})"
+                # In sandboxed tool runners, HOME is often read-only and LibreOffice can abort.
+                if not os.access(Path.home(), os.W_OK):
+                    details += (
+                        "\nHOME is not writable in this environment; LibreOffice headless .doc conversion "
+                        "may crash under sandbox restrictions. Workaround: convert .doc → .docx outside the "
+                        "sandbox, then convert the .docx to Markdown."
+                    )
+
+            print(f"Error: {details}", file=sys.stderr)
+            raise RuntimeError(f"LibreOffice conversion failed: {details}")
 
         # LibreOffice creates the file with the same basename
         created_file = os.path.join(output_dir, f"{doc_basename}.docx")

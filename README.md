@@ -33,10 +33,18 @@ unzip doc-to-markdown.zip
 
 ### Step 2: Install Dependencies
 
-#### Required (for .docx files):
+The converter will use `uvx` (from `uv`) if available. If `uvx` is not installed, it will fall back to a `markitdown` executable on `PATH`.
+
+#### Option A (recommended): install `uv` (provides `uvx`)
 ```bash
-pip install markitdown pillow
+brew install uv
 ```
+
+#### Option B: install `markitdown` directly
+```bash
+pip install 'markitdown[all]'
+```
+`markitdown` requires Python 3.10+.
 
 #### Optional (for legacy .doc files):
 ```bash

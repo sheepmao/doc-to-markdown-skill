@@ -24,19 +24,18 @@ def clean_markdown(content, remove_strikethrough=False, remove_toc_links=True):
     lines = content.split('\n')
     cleaned_lines = []
 
-    # Patterns to remove
-    word_comment_markers = [
-        r'^\[///txt\]$',
-        r'^\[/\\\*\\\*\\\*\]$',
-        r'^\[\\\*\\\*\\\*/\]$',
-        r'^\[txt///\]$',
-    ]
+    word_comment_markers = {
+        '[///txt]',
+        '[/***]',
+        '[***/]',
+        '[txt///]',
+    }
 
     skip_next_empty = False
 
     for i, line in enumerate(lines):
         # Skip Word comment markers
-        if any(re.match(pattern, line.strip()) for pattern in word_comment_markers):
+        if line.strip() in word_comment_markers:
             skip_next_empty = True
             continue
 
@@ -52,13 +51,7 @@ def clean_markdown(content, remove_strikethrough=False, remove_toc_links=True):
 
         # Clean up Word TOC links if requested
         if remove_toc_links and re.match(r'^\[.*\]\(#_Toc\d+\)$', line.strip()):
-            # Convert to plain heading reference
-            # [1 Arc 4](#_Toc200457262) -> 1. Arc
-            match = re.match(r'^\[([\d.]+)\s+(.+?)\s+\d+\]\(#_Toc\d+\)$', line.strip())
-            if match:
-                num, title = match.groups()
-                # Skip page numbers in TOC
-                continue
+            continue
 
         # Skip consecutive empty lines after removing markers
         if skip_next_empty and not line.strip():

@@ -24,6 +24,7 @@ wheels/
 venv/
 ENV/
 env/
+.venv/
 
 # IDE
 .vscode/
@@ -55,3 +56,6 @@ tmp/
 *.doc
 !SKILL.md
 !README.md
+
+# Local uv cache (do not commit)
+.uv-cache/

@@ -10,9 +10,16 @@ import re
 import subprocess
 import hashlib
 import base64
+import shlex
+import tempfile
 from pathlib import Path
 from zipfile import ZipFile
 import shutil
+
+import clean_markdown
+
+_LIBREOFFICE_HEADLESS_DISABLED = False
+_LIBREOFFICE_HEADLESS_WARNING_PRINTED = False
 
 def natural_sort_key(filename):
     """
@@ -47,9 +54,26 @@ def convert_wmf_emf_to_png(image_path, output_dir):
     if ext.lower() not in ['.wmf', '.emf']:
         return filename
 
+    global _LIBREOFFICE_HEADLESS_DISABLED, _LIBREOFFICE_HEADLESS_WARNING_PRINTED
+    if _LIBREOFFICE_HEADLESS_DISABLED:
+        return filename
+
+    # In sandboxed tool runners, HOME may be read-only; LibreOffice headless often aborts.
+    if not os.access(Path.home(), os.W_OK):
+        _LIBREOFFICE_HEADLESS_DISABLED = True
+        if not _LIBREOFFICE_HEADLESS_WARNING_PRINTED:
+            print(
+                "  ⚠ Skipping WMF/EMF → PNG conversion (HOME is not writable in this environment)",
+                file=sys.stderr,
+            )
+            _LIBREOFFICE_HEADLESS_WARNING_PRINTED = True
+        return filename
+
     soffice = find_libreoffice()
     if not soffice:
-        print(f"  ⚠ LibreOffice not found, keeping {filename} as-is", file=sys.stderr)
+        if not _LIBREOFFICE_HEADLESS_WARNING_PRINTED:
+            print("  ⚠ LibreOffice not found; keeping WMF/EMF images as-is", file=sys.stderr)
+            _LIBREOFFICE_HEADLESS_WARNING_PRINTED = True
         return filename
 
     try:
@@ -66,6 +90,15 @@ def convert_wmf_emf_to_png(image_path, output_dir):
         new_filename = f"{name}.png"
         new_path = os.path.join(output_dir, new_filename)
 
+        if result.returncode != 0:
+            stderr = (result.stderr or "").strip()
+            if stderr:
+                print(f"  ⚠ LibreOffice failed converting {filename}: {stderr}", file=sys.stderr)
+            else:
+                print(f"  ⚠ LibreOffice failed converting {filename} (exit {result.returncode})", file=sys.stderr)
+            if result.returncode < 0:
+                _LIBREOFFICE_HEADLESS_DISABLED = True
+
         if os.path.exists(new_path):
             # Remove original WMF/EMF file
             os.remove(image_path)
@@ -78,6 +111,85 @@ def convert_wmf_emf_to_png(image_path, output_dir):
         print(f"  ⚠ Error converting {filename}: {e}", file=sys.stderr)
         return filename
 
+def get_markitdown_cmd():
+    """
+    Return the base command to run `markitdown` (either via uvx or directly).
+
+    Environment overrides:
+    - MARKITDOWN_CMD: full command to run (e.g. "markitdown" or "uvx ... markitdown")
+    - MARKITDOWN_UVX_PYTHON: uvx Python version to use (default: 3.11)
+    - MARKITDOWN_UVX_OFFLINE: if set to 0/false/no, allow uvx to use network (default: offline)
+    """
+    override = os.environ.get("MARKITDOWN_CMD")
+    if override:
+        return shlex.split(override)
+
+    local_venv = Path(__file__).resolve().parent / ".venv"
+    local_markitdown = local_venv / ("Scripts/markitdown.exe" if os.name == "nt" else "bin/markitdown")
+    if local_markitdown.exists():
+        return [str(local_markitdown)]
+
+    markitdown = shutil.which("markitdown")
+    if markitdown:
+        return [markitdown]
+
+    uvx = shutil.which("uvx")
+    if uvx:
+        python_version = os.environ.get("MARKITDOWN_UVX_PYTHON", "3.11")
+        offline = os.environ.get("MARKITDOWN_UVX_OFFLINE", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+        }
+        return [
+            uvx,
+            "-q",
+            *(["--offline"] if offline else []),
+            "--python",
+            python_version,
+            "--from",
+            "markitdown[all]",
+            "markitdown",
+        ]
+
+    raise RuntimeError(
+        "markitdown not found. Install `uv` (provides `uvx`) or install `markitdown` and ensure it is on PATH."
+    )
+
+def run_markitdown(args, timeout):
+    """
+    Run markitdown reliably.
+
+    Uses a workspace-local uv cache by default when running via uvx.
+    If uvx can't write to the cache location, re-run with UV_CACHE_DIR in /tmp.
+    """
+    base_cmd = get_markitdown_cmd()
+    cmd = base_cmd + list(args)
+
+    env = os.environ.copy()
+    uses_uvx = os.path.basename(base_cmd[0]) == "uvx"
+    if uses_uvx and "UV_CACHE_DIR" not in env:
+        default_cache = Path(__file__).resolve().parent / ".uv-cache"
+        default_cache.mkdir(parents=True, exist_ok=True)
+        env["UV_CACHE_DIR"] = str(default_cache)
+
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    if (
+        uses_uvx
+        and result.returncode != 0
+        and (
+            "Failed to initialize cache at" in (result.stderr or "")
+            or "failed to initialize cache" in (result.stderr or "").lower()
+        )
+    ):
+        fallback_cache = os.path.join(tempfile.gettempdir(), "uv-cache")
+        os.makedirs(fallback_cache, exist_ok=True)
+        if env.get("UV_CACHE_DIR") != fallback_cache:
+            env["UV_CACHE_DIR"] = fallback_cache
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+
+    return result
+
 def get_markitdown_image_hashes(docx_path):
     """
     Run markitdown with --keep-data-uris to get full base64 images,
@@ -85,9 +197,7 @@ def get_markitdown_image_hashes(docx_path):
     markitdown actually converted and in what order.
     """
     try:
-        cmd = ['uvx', '--from', 'markitdown[all]', 'markitdown',
-               '--keep-data-uris', docx_path]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        result = run_markitdown(['--keep-data-uris', docx_path], timeout=300)
 
         if result.returncode != 0:
             return None
@@ -233,7 +343,13 @@ def extract_images_from_docx(docx_path, output_dir):
         wmf_emf_count = sum(1 for f in images_extracted if f.lower().endswith(('.wmf', '.emf')))
         conversion_map = {}
         if wmf_emf_count > 0:
-            print(f"  Converting {wmf_emf_count} WMF/EMF files to PNG...")
+            if not os.access(Path.home(), os.W_OK):
+                print("  WMF/EMF detected, but HOME is not writable; keeping vector images as-is")
+            elif not find_libreoffice():
+                print("  WMF/EMF detected, but LibreOffice not found; keeping vector images as-is")
+            else:
+                print(f"  Converting {wmf_emf_count} WMF/EMF files to PNG...")
+
             for img in images_extracted:
                 img_path = os.path.join(output_dir, img)
                 new_name = convert_wmf_emf_to_png(img_path, output_dir)
@@ -284,8 +400,7 @@ def extract_images_from_docx(docx_path, output_dir):
 def convert_to_markdown(docx_path, md_path):
     """Convert Word document to Markdown using markitdown (without embedded images)"""
     try:
-        cmd = ['uvx', '--from', 'markitdown[all]', 'markitdown', docx_path, '-o', md_path]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        result = run_markitdown([docx_path, '-o', md_path], timeout=180)
 
         if result.returncode != 0:
             print(f"Error converting to markdown: {result.stderr}", file=sys.stderr)
@@ -313,127 +428,63 @@ def replace_image_references(md_path, images_dir_name, images, images_dir=None, 
     with open(md_path, 'r', encoding='utf-8') as f:
         content = f.read()
 
-    # Count truncated image references
-    truncated_refs = re.findall(r'!\[\]\(data:image/[^;]+;base64\.\.\.\)', content)
+    data_uri_pattern = re.compile(
+        r'!\[\]\(data:image/[^;]+;base64(?:\.\.\.|,[A-Za-z0-9+/=]+)\)'
+    )
+    matches = list(data_uri_pattern.finditer(content))
 
-    if not truncated_refs:
-        print("Warning: No truncated image references found", file=sys.stderr)
+    if not matches:
+        print("Warning: No base64 image references found in Markdown", file=sys.stderr)
         return content
 
-    print(f"Found {len(truncated_refs)} image references in Markdown")
-    print(f"Extracted {len(images)} images from document")
+    print(f"Found {len(matches)} image references in Markdown")
+    print(f"Prepared {len(images)} images for Markdown references")
 
-    # Replace each truncated reference with actual image path or base64
-    for i, img_ref in enumerate(truncated_refs):
-        if i < len(images):
-            img_filename = images[i]
+    index = 0
 
-            if embed_base64 and images_dir:
-                # Read image and convert to base64
-                img_path = os.path.join(images_dir, img_filename)
-                try:
-                    with open(img_path, 'rb') as img_file:
-                        img_data = img_file.read()
-                    b64_data = base64.b64encode(img_data).decode('utf-8')
+    def replacement(match):
+        nonlocal index, content
+        if index >= len(images):
+            print("Warning: More image references than extracted images", file=sys.stderr)
+            return match.group(0)
 
-                    # Determine mime type
-                    ext = os.path.splitext(img_filename)[1].lower()
-                    mime_types = {
-                        '.png': 'image/png',
-                        '.jpg': 'image/jpeg',
-                        '.jpeg': 'image/jpeg',
-                        '.gif': 'image/gif',
-                        '.bmp': 'image/bmp',
-                        '.webp': 'image/webp',
-                    }
-                    mime_type = mime_types.get(ext, 'image/png')
+        img_filename = images[index]
+        index += 1
 
-                    replacement = f"![](data:{mime_type};base64,{b64_data})"
-                    content = content.replace(img_ref, replacement, 1)
-                    print(f"  Embedded image {i+1}: {img_filename} ({len(b64_data)} chars)")
-                except Exception as e:
-                    print(f"  Warning: Could not embed {img_filename}: {e}", file=sys.stderr)
-                    # Fall back to path reference
-                    img_path_ref = f"{images_dir_name}/{img_filename}"
-                    content = content.replace(img_ref, f"![]({img_path_ref})", 1)
-            else:
-                # Use relative path
-                img_path_ref = f"{images_dir_name}/{img_filename}"
-                content = content.replace(img_ref, f"![]({img_path_ref})", 1)
-                print(f"  Replaced image {i+1}: {img_filename}")
-        else:
-            print(f"Warning: More image references than extracted images", file=sys.stderr)
+        if embed_base64 and images_dir:
+            img_path = os.path.join(images_dir, img_filename)
+            try:
+                with open(img_path, 'rb') as img_file:
+                    img_data = img_file.read()
+                b64_data = base64.b64encode(img_data).decode('utf-8')
+
+                ext = os.path.splitext(img_filename)[1].lower()
+                mime_types = {
+                    '.png': 'image/png',
+                    '.jpg': 'image/jpeg',
+                    '.jpeg': 'image/jpeg',
+                    '.gif': 'image/gif',
+                    '.bmp': 'image/bmp',
+                    '.webp': 'image/webp',
+                }
+                mime_type = mime_types.get(ext, 'image/png')
+
+                print(f"  Embedded image {index}: {img_filename} ({len(b64_data)} chars)")
+                return f"![](data:{mime_type};base64,{b64_data})"
+            except Exception as e:
+                print(f"  Warning: Could not embed {img_filename}: {e}", file=sys.stderr)
+
+        img_path_ref = f"{images_dir_name}/{img_filename}"
+        print(f"  Replaced image {index}: {img_filename}")
+        return f"![]({img_path_ref})"
+
+    content, _ = data_uri_pattern.subn(replacement, content)
 
     # Write back
     with open(md_path, 'w', encoding='utf-8') as f:
         f.write(content)
 
     return content
-
-def clean_markdown_content(content, remove_strikethrough=True):
-    """
-    Clean up Markdown content by removing redundant markers and content.
-
-    Removes:
-    - Word comment markers: [///txt], [/***], [***/], [txt///]
-    - Word TOC links: [1 Arc 4](#_Toc200457262)
-    - Strikethrough revision history (optional)
-    """
-    lines = content.split('\n')
-    cleaned_lines = []
-
-    # Patterns to remove
-    word_comment_markers = [
-        r'^\[///txt\]$',
-        r'^\[/\\\*\\\*\\\*\]$',
-        r'^\[\\\*\\\*\\\*/\]$',
-        r'^\[txt///\]$',
-    ]
-
-    skip_next_empty = False
-
-    for i, line in enumerate(lines):
-        # Skip Word comment markers
-        if any(re.match(pattern, line.strip()) for pattern in word_comment_markers):
-            skip_next_empty = True
-            continue
-
-        # Optionally remove strikethrough lines (revision history)
-        if remove_strikethrough:
-            # Remove lines that are entirely strikethrough or marked as removed
-            if line.strip().startswith('~~') or '(removed)' in line.lower():
-                # Also check if this is a list item with strikethrough content
-                if re.match(r'^\s*\d+\.\s+\(removed\)', line.strip()):
-                    continue
-                if re.match(r'^~~.*~~$', line.strip()):
-                    continue
-
-        # Clean up Word TOC links
-        if re.match(r'^\[.*\]\(#_Toc\d+\)$', line.strip()):
-            # Skip Word-generated TOC links
-            continue
-
-        # Skip consecutive empty lines after removing markers
-        if skip_next_empty and not line.strip():
-            skip_next_empty = False
-            continue
-
-        skip_next_empty = False
-        cleaned_lines.append(line)
-
-    # Remove excessive blank lines (more than 2 consecutive)
-    result = []
-    blank_count = 0
-    for line in cleaned_lines:
-        if not line.strip():
-            blank_count += 1
-            if blank_count <= 2:
-                result.append(line)
-        else:
-            blank_count = 0
-            result.append(line)
-
-    return '\n'.join(result)
 
 def main():
     import argparse
@@ -454,8 +505,18 @@ def main():
         print(f"Error: File not found: {docx_path}", file=sys.stderr)
         sys.exit(1)
 
-    if not docx_path.lower().endswith(('.docx', '.doc')):
+    docx_path_lower = docx_path.lower()
+
+    if not docx_path_lower.endswith(('.docx', '.doc')):
         print(f"Error: Not a Word document: {docx_path}", file=sys.stderr)
+        sys.exit(1)
+
+    if docx_path_lower.endswith('.doc'):
+        print(
+            "Error: convert_with_images.py only supports .docx.\n"
+            "Use convert_word_to_markdown.py to convert .doc → .docx first.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     # Determine output paths
@@ -477,7 +538,17 @@ def main():
     images = extract_images_from_docx(docx_path, images_dir)
 
     if images:
-        print(f"✓ Extracted {len(images)} images to {images_dir}/")
+        extracted_files = [
+            f
+            for f in os.listdir(images_dir)
+            if os.path.isfile(os.path.join(images_dir, f))
+        ]
+        extracted_count = len(extracted_files)
+        print(f"✓ Extracted {extracted_count} images to {images_dir}/")
+        if extracted_count != len(images):
+            print(
+                f"  (markitdown referenced {len(images)} images; keeping {extracted_count - len(images)} extra extracted files)"
+            )
         for img in images:
             img_path = os.path.join(images_dir, img)
             img_size = os.path.getsize(img_path)
@@ -516,7 +587,11 @@ def main():
         original_content = f.read()
 
     original_lines = len(original_content.splitlines())
-    cleaned_content = clean_markdown_content(original_content, remove_strikethrough=True)
+    cleaned_content = clean_markdown.clean_markdown(
+        original_content,
+        remove_strikethrough=True,
+        remove_toc_links=True,
+    )
     cleaned_lines = len(cleaned_content.splitlines())
 
     with open(md_path, 'w', encoding='utf-8') as f:
@@ -543,7 +618,14 @@ def main():
     print("✓ Conversion complete!")
     print(f"  Markdown: {md_path} ({cleaned_lines} lines, {final_size:,} bytes)")
     if images and not embed_base64:
-        print(f"  Images: {images_dir}/ ({len(images)} files)")
+        image_file_count = len(
+            [
+                f
+                for f in os.listdir(images_dir)
+                if os.path.isfile(os.path.join(images_dir, f))
+            ]
+        )
+        print(f"  Images: {images_dir}/ ({image_file_count} files)")
     elif images and embed_base64:
         print(f"  Images: {len(images)} embedded as base64")
     print("=" * 60)
